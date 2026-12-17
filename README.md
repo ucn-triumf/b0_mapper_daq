@@ -4,7 +4,7 @@ Python interface to the TUCAN fluxgate magnetometer readout box (DE10-Nano with 
 
 Source: `FluxgateBox.py`. Device firmware and protocol: `Magnetometer Code Development Rev0/docs/ETHERNET_INTERFACE.md`.
 
-Requirements: `pyzmq`, `numpy`. `h5py` is only needed for `.h5` files.
+Requirements: `pyzmq`, `numpy`. `h5py` is only needed for `.h5` files, `matplotlib` only for `live_draw`.
 
 ---
 
@@ -413,7 +413,7 @@ Opens a ZeroMQ SUB socket on `tcp://<ip>:5555` (data) and a REQ socket on `tcp:/
 
 **`stop()`** stops the thread and waits for it to end. This also closes the data socket, so to poll again, create a new `FluxgateBox`.
 
-**`poll()`** receives all queued messages without blocking. It updates `data` and, while recording, appends every message to the record buffer. Call it yourself only if `start()` is not used; then call it often enough that the box's 256-message queue does not overflow.
+**`poll()`** receives all queued messages without blocking. It updates `data` and, while recording, appends every message to the record buffer. While `live_draw` runs, it also appends the drawn magnetometers' messages to its rolling buffers. Call it yourself only if `start()` is not used; then call it often enough that the box's 256-message queue does not overflow.
 
 ### 6.3 Recording
 
@@ -440,6 +440,17 @@ Opens a ZeroMQ SUB socket on `tcp://<ip>:5555` (data) and a REQ socket on `tcp:/
 **`get_volts(magnetometer)` → np.ndarray** returns the latest `(Vx, Vy, Vz)`, or NaN for each axis if nothing has been received. `magnetometer` is 1–16.
 
 **`get_time(magnetometer)` → float** returns the box time of the latest message, or NaN.
+
+**`live_draw(magnetometers=None, window_s=10, scale=None)`** draws the incoming waveforms in a scrolling matplotlib figure and blocks until the window is closed. One subplot per magnetometer, each with X, Y and Z over the last `window_s` seconds, against time before the newest message. Every message is drawn, not only the latest per refresh. The figure is redrawn every `LIVE_REFRESH_MS`.
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `magnetometers` | iterable of int | Magnetometers 1–16 to draw. Default: those enabled on the box (register 5) |
+| `window_s` | float | Width of the time window, in s |
+| `scale` | float | Optional Mag690 scale in V/µT (section 4.6). If given, plot µT; otherwise V |
+
+- **Polling:** it calls `start()` if polling is not running and leaves it running afterwards, since `stop()` closes the data socket. Recording is not affected.
+- **Raises:** `ValueError` if no magnetometer is given or enabled, or a number is outside 1–16.
 
 ### 6.5 Configuration (apply with `toggle_reset()`)
 
@@ -530,6 +541,7 @@ Raises `ValueError` if `frequency_hz ≤ 0`.
 | `MODULATOR_FREQUENCY`, `SINC5_DECIMATION`, `SINC5_RATE` | 1 MHz, 32, 31.25 kHz |
 | `VOLTAGE_REFERENCE` | 2.5 V internal reference |
 | `COMMAND_TIMEOUT_MS` | Reply timeout for register reads and writes, 2000 ms |
+| `LIVE_REFRESH_MS` | Time between figure updates in `live_draw`, 100 ms |
 | `NPZ_EXTENSIONS`, `HDF5_EXTENSIONS` | Accepted file extensions |
 
 ---

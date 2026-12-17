@@ -8,12 +8,16 @@ import struct
 import numpy as np
 import threading
 import warnings
+from collections import deque
 import time # for debugging
 
 VOLTAGE_REFERENCE = 2.5
 
 # how long a register read/write waits for the box to reply before giving up
 COMMAND_TIMEOUT_MS = 2000
+
+# time between figure updates in live_draw
+LIVE_REFRESH_MS = 100
 
 # column order of the waveform arrays returned by stop_record and stored in files
 WAVEFORM_COLUMNS = ("tx_counter", "time", "Vx", "Vy", "Vz")
@@ -134,7 +138,13 @@ class FluxgateBox(object):
 
         # waveform recording: list of raw message tuples while recording, else None
         self._record = None
-        self._record_lock = threading.Lock() # guards _record between poll and stop_record
+
+        # live drawing: dict magnetometer -> deque of data entries while
+        # live_draw runs, else None
+        self._live = None
+
+        # guards _record and _live between poll and the record/draw methods
+        self._record_lock = threading.Lock()
 
         # multithreaded polling
         self.interval = poll_ms/1000
@@ -153,13 +163,16 @@ class FluxgateBox(object):
         samples were taken.
 
         While recording (see `start_record`), every message is also appended
-        to the record buffer unconverted.
+        to the record buffer unconverted. While `live_draw` runs, the
+        converted messages of the drawn magnetometers are also appended to
+        its rolling buffers.
         """
 
         # hold the lock for the whole drain so stop_record cannot take the
         # buffer mid-drain (one acquire per poll, not per message)
         with self._record_lock:
             record = self._record
+            live = self._live
 
             # loop until the queue is fully drained - ensure that data is newest
             while True:
@@ -193,6 +206,10 @@ class FluxgateBox(object):
                                          raw_to_voltage(mag_x),
                                          raw_to_voltage(mag_y),
                                          raw_to_voltage(mag_z)]
+
+                # the entry is replaced, never modified, so it can be shared
+                if live is not None and mag_id + 1 in live:
+                    live[mag_id + 1].append(self.data[mag_id + 1])
                 # if mag_id == 0 :
                 #     print(f'{time.time()-time_sec+time_nsec*1e-9:.3f} {time_sec+time_nsec*1e-9:.3f} {mag_id}: {self.get_volts(mag_id)*10} uT', flush=True)
 
@@ -377,6 +394,112 @@ class FluxgateBox(object):
                     if isinstance(value, np.ndarray) and value.dtype.kind == "U":
                         value = value.tolist()
                     h5file.attrs[name] = value
+
+    def live_draw(self, magnetometers=None, window_s=10, scale=None):
+        """Draw the incoming waveforms in a scrolling figure until it is closed.
+
+        One subplot per magnetometer, each with its X, Y and Z traces over the
+        last `window_s` seconds, against time before the newest message. All
+        messages are drawn, not only the latest per refresh, so the traces
+        show the waveform at the full message rate. Blocks until the window
+        is closed.
+
+        Starts the polling thread (`start`) if it is not running and leaves
+        it running afterwards, because `stop` closes the data socket for
+        good. Recording with `start_record` / `stop_record` is not affected.
+
+        Needs matplotlib with an interactive backend.
+
+        Args:
+            magnetometers (iterable of int, optional): magnetometer numbers
+                1-16 to draw. Default: those enabled on the box (register 5).
+            window_s (float): width of the time window, in s
+            scale (float, optional): Mag690 scale in V/uT (e.g. 0.1 for the
+                +/-100 uT range). If given, plot the field in uT; otherwise
+                plot volts at the ADC input.
+
+        Raises:
+            ValueError: if no magnetometer is given or enabled, or a number is
+                outside 1-16
+        """
+        import matplotlib.pyplot as plt # only needed for live drawing
+        from matplotlib.animation import FuncAnimation
+
+        magnetometers = self.magnetometers if magnetometers is None else list(magnetometers)
+        if not magnetometers:
+            raise ValueError("No magnetometers to draw: none given and none enabled on the box")
+        invalid = [number for number in magnetometers if number not in range(1, 17)]
+        if invalid:
+            raise ValueError(f"Magnetometer numbers {invalid} are outside 1-16")
+
+        # one rolling buffer per magnetometer, long enough to hold window_s at
+        # the fastest rate it can reach (enabled alone, rate code 0)
+        buffers = {magnetometer: deque(maxlen=int(np.ceil(
+                       window_s * message_rate(0, 1 << (magnetometer - 1)))))
+                   for magnetometer in magnetometers}
+        with self._record_lock:
+            self._live = buffers
+        if self._thread is None:
+            self.start()
+
+        if scale is None:
+            conversion, unit = 1, "V"
+        else:
+            conversion, unit = 1 / scale, "µT"
+
+        # columns of the entries in self.data, as stored in the buffers
+        time_column = 1
+        voltage_columns = (3, 4, 5)
+
+        figure, axes = plt.subplots(len(magnetometers), 1, sharex=True, squeeze=False,
+                                    figsize=(10, 1 + 2.5 * len(magnetometers)))
+        axes = axes[:, 0]
+        lines = {}
+        for axis, magnetometer in zip(axes, magnetometers):
+            lines[magnetometer] = [axis.plot([], [], label=axis_name)[0]
+                                   for axis_name in "XYZ"]
+            axis.set_ylabel(f"mag {magnetometer} ({unit})")
+        axes[0].legend(loc="upper left")
+        axes[-1].set_xlabel("Time before latest message (s)")
+        axes[-1].set_xlim(-window_s, 0)
+
+        def update(frame):
+            """FuncAnimation callback: redraw all traces from the buffers."""
+            # copy under the lock (fast) and convert outside it, so poll is
+            # not held up long enough for the box's queue to overflow
+            with self._record_lock:
+                snapshots = {magnetometer: list(buffer)
+                             for magnetometer, buffer in buffers.items()}
+            entries = {magnetometer: np.array(snapshot, dtype=float).reshape(-1, 6)
+                       for magnetometer, snapshot in snapshots.items()}
+
+            if self._thread is None or not self._thread.is_alive():
+                figure.suptitle("Polling thread has died: no new data (see traceback)",
+                                color="red")
+
+            # common time reference: the newest message of any magnetometer
+            nonempty = [entry for entry in entries.values() if len(entry) > 0]
+            if not nonempty:
+                return
+            latest_time = max(entry[-1, time_column] for entry in nonempty)
+
+            for axis, magnetometer in zip(axes, magnetometers):
+                time_s = entries[magnetometer][:, time_column] - latest_time
+                in_window = time_s >= -window_s # buffer can span more than the window
+                for line, column in zip(lines[magnetometer], voltage_columns):
+                    line.set_data(time_s[in_window],
+                                  entries[magnetometer][in_window, column] * conversion)
+                axis.relim()
+                axis.autoscale_view(scalex=False)
+
+        # keep a reference: matplotlib stops an animation that is garbage-collected
+        animation = FuncAnimation(figure, update, interval=LIVE_REFRESH_MS,
+                                  cache_frame_data=False)
+        try:
+            plt.show()
+        finally:
+            with self._record_lock:
+                self._live = None
 
     def get_volts(self, magnetometer):
         """Get latest fluxgate message in volts
